@@ -95,6 +95,7 @@ Table of contents
 
 ## Related projects
 - [g4f-go](g4f-go/README.md) – Self-contained Go launcher for g4f (downloads CPython + g4f on demand; includes the `g4f-go sandbox` launcher for Docker, Podman and udocker)
+- [ws-bridge](projects/ws-bridge/) – WhatsApp bridge for g4f, g4f-go, OpenCode, Pi, shell, image generation, YouTube media, voice transcription and host URL opening with debounced jobs and live output
 - [remote_desktop](projects/remote-desktop/) – WebRTC-based remote desktop host/viewer
 - [sandbox-desktop](https://g4f.dev/docs/sandbox-desktop) – TigerVNC + Xfce + noVNC desktop in Docker with preinstalled coding agents ([menu/tool list](docker/sandbox-menu/README.md), [start script](bin/start-sandbox-desktop.sh), [Dockerfile](docker/Dockerfile-sandbox-desktop))
 
@@ -501,7 +502,6 @@ Repository: https://github.com/xtekky/gpt4free
 
 ### How AI can help you write code
 - See: [docs/guides/help_me](https://g4f.dev/docs/guides/help_me) for prompt templates and workflows to accelerate development.
-- Automatic development loop: [docs/dev-pipeline](https://g4f.dev/docs/dev-pipeline) explains `bin/dev-pipeline`, which reads tasks from `AGENTS.md` and implements them with working free models from pi-freeflow.
 
 ---
 

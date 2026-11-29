@@ -20,6 +20,10 @@ from g4f.mcp.tools import (
     FileSearchGlobTool,
 )
 from g4f.mcp.pa_provider import execute_safe_code, get_workspace_dir, SAFE_MODULES
+from g4f.mcp import mobile as mobile_module
+# The bootstrap helper is Flask-free; importing website.py would require the
+# full GUI requirements, which the min-requirements CI job does not install.
+from g4f.gui.server import mobile_bootstrap as website_module
 
 try:
     from ddgs import DDGS, DDGSError
@@ -31,6 +35,84 @@ except ImportError:
 
 # Total number of tools registered in MCPServer (derived at import time)
 _TOOL_COUNT = len(MCPServer().tools)
+
+
+class TestMobileMcpChatBootstrap(unittest.TestCase):
+    """The chat page learns about the native server only on Android hosts."""
+
+    HTML = "<html><body><div id='chat'></div></body></html>"
+
+    def test_disabled_without_env(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = website_module.with_mobile_mcp_bootstrap(self.HTML, "chat/index")
+        self.assertEqual(result, self.HTML)
+
+    def test_chat_html_gets_single_bootstrap(self):
+        with mock.patch.dict(os.environ, {
+            "G4F_MOBILE_MCP": "1",
+            "G4F_MOBILE_MCP_URL": "http://127.0.0.1:1338/mcp",
+        }):
+            result = website_module.with_mobile_mcp_bootstrap(self.HTML, "chat/index")
+            again = website_module.with_mobile_mcp_bootstrap(result, "chat/index")
+        self.assertIn('id="g4f-mobile-mcp-auto"', result)
+        self.assertIn("var origin = 'http://127.0.0.1:1338'", result)
+        self.assertIn("origin + '/health'", result)
+        self.assertIn("createCalendarEvent", result)
+        self.assertEqual(again, result)
+
+    def test_non_chat_assets_are_untouched(self):
+        with mock.patch.dict(os.environ, {"G4F_MOBILE_MCP": "1"}):
+            result = website_module.with_mobile_mcp_bootstrap("console.log(1)", "chat/app.js")
+        self.assertEqual(result, "console.log(1)")
+
+
+class TestMobileMcpBridge(unittest.IsolatedAsyncioTestCase):
+    """Android action proxies are opt-in and forward only declared arguments."""
+
+    NAMES = {
+        "turnOnFlashlight", "turnOffFlashlight", "createContact", "sendEmail",
+        "showLocationOnMap", "openWifiSettings", "createCalendarEvent",
+    }
+
+    def test_disabled_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(mobile_module.mobile_mcp_enabled())
+            self.assertEqual(mobile_module.get_mobile_tools(), {})
+
+    def test_enabled_tools_match_gallery_actions(self):
+        with mock.patch.dict(os.environ, {"G4F_MOBILE_MCP": "1"}):
+            tools = mobile_module.get_mobile_tools()
+        self.assertEqual(set(tools), self.NAMES)
+        self.assertEqual(tools["createContact"].input_schema["required"],
+                         ["firstName", "lastName", "phoneNumber", "email"])
+        self.assertEqual(tools["createCalendarEvent"].input_schema["required"],
+                         ["datetime", "title"])
+
+    async def test_execute_forwards_to_native_server(self):
+        payload = {"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": '{"result":"success"}'}],
+            "structuredContent": {"result": "success", "enabled": True},
+            "isError": False,
+        }}
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        opener = mock.MagicMock()
+        opener.open.return_value = response
+
+        with mock.patch.dict(os.environ, {
+            "G4F_MOBILE_MCP": "1",
+            "G4F_MOBILE_MCP_URL": "http://127.0.0.1:1338/mcp",
+        }), mock.patch.object(mobile_module.urllib.request, "build_opener",
+                              return_value=opener):
+            tool = mobile_module.get_mobile_tools()["turnOnFlashlight"]
+            result = await tool.execute({"origin": "http://127.0.0.1:1337", "extra": "ignored"})
+
+        self.assertEqual(result, {"result": "success", "enabled": True})
+        request = opener.open.call_args.args[0]
+        body = json.loads(request.data)
+        self.assertEqual(body["method"], "tools/call")
+        self.assertEqual(body["params"]["name"], "turnOnFlashlight")
+        self.assertEqual(body["params"]["arguments"], {})
 
 
 class TestMCPServer(unittest.IsolatedAsyncioTestCase):

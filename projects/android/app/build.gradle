@@ -136,7 +136,10 @@ android {
             useLegacyPackaging true
         }
         resources {
-            excludes += ['META-INF/DEPENDENCIES']
+            excludes += ['META-INF/DEPENDENCIES',
+                         // Stale root-owned asset from an earlier .tar.gz build;
+                         // the bundled overlay now lives in prebuilt-tgz/.
+                         'assets/container/prebuilt/**']
         }
     }
 }
@@ -145,10 +148,45 @@ android {
 // (The property name is kept for existing CI invocations.)
 def containerPythonAbi = project.findProperty("containerPythonAbi") ?: "arm64-v8a"
 
+// The pinned rootfs has no /etc/ssl/certs store. Ship certifi's Mozilla CA
+// bundle so g4f-go's first HTTPS download and pip work before any apt pass.
+task prepareCaBundle(type: Exec) {
+    commandLine 'python3', "${rootDir}/prepare_ca_bundle.py"
+    inputs.file("${rootDir}/prepare_ca_bundle.py")
+    outputs.file("src/main/assets/container/scripts/ca-certificates.crt")
+}
+
+// Optional: regenerate the v3 overlay locally. Normal APK builds use the
+// pinned release overlay in catalog.json, so these tasks need Docker/BuildKit
+// plus QEMU/binfmt only when explicitly requested (e.g. `gradle copyPrebuiltAssets`).
+task preparePrebuiltOverlay(type: Exec) {
+    dependsOn prepareCaBundle, 'copyG4fAssets'
+    commandLine 'python3', "${rootDir}/prepare_prebuilt.py", '--abi', containerPythonAbi
+    inputs.file("${rootDir}/prepare_prebuilt.py")
+    inputs.file("${rootDir}/prepare_proot.py")
+    inputs.file("src/main/assets/container/catalog.json")
+    inputs.file("src/main/assets/container/scripts/ca-certificates.crt")
+    inputs.file("${rootDir}/../../g4f-go/dist/linux-arm64/g4f-go")
+    inputs.file("${rootDir}/../../g4f-go/dist/linux-amd64/g4f-go")
+    // AGP unpacks and renames assets ending in ".gz" (the archive would reach
+    // the app as ".tar"), so keep the bundled overlay under a ".tgz" name.
+    outputs.file("${rootDir}/build/prebuilt/g4f-bookworm-overlay-v3.tgz.${containerPythonAbi}")
+    outputs.file("src/main/assets/container/catalog.json")
+}
+
+task copyPrebuiltAssets(type: Copy) {
+    dependsOn preparePrebuiltOverlay
+    from("${rootDir}/build/prebuilt/g4f-bookworm-overlay-v3.tgz.${containerPythonAbi}")
+    rename { "g4f-bookworm-overlay-v3.tgz" }
+    into("src/main/assets/container/prebuilt-tgz")
+}
+
 // sandbox-cli (and the installers it launches) need curl. The pinned static
 // musl build embeds a CA bundle, so it works without apt or system certs.
 task prepareCurlBinary(type: Exec) {
-    dependsOn 'copyG4fAssets'
+    // copyG4fAssets declares src/main/assets as its output dir; catalog.json
+    // lives there, so Gradle requires explicit ordering between the two.
+    mustRunAfter 'copyG4fAssets'
     commandLine 'python3', "${rootDir}/prepare_curl.py", '--abi', containerPythonAbi
     inputs.file("src/main/assets/container/catalog.json")
     inputs.file("${rootDir}/prepare_curl.py")
@@ -160,7 +198,7 @@ task prepareCurlBinary(type: Exec) {
 // release plus the sandbox-desktop branding/touch controls. Generated files
 // stay out of git; the APK gets them from src/main/assets/container/scripts/novnc.
 task prepareNovncClient(type: Exec) {
-    dependsOn 'copyG4fAssets'
+    mustRunAfter 'copyG4fAssets'
     commandLine 'python3', "${rootDir}/prepare_novnc.py"
     inputs.file("src/main/assets/container/catalog.json")
     inputs.file("${rootDir}/prepare_novnc.py")
@@ -224,14 +262,15 @@ task copyG4fAssets(type: Copy) {
 // loader are extracted from the pinned Termux .deb into jniLibs before AGP
 // packages the APK. They end up in the read-only nativeLibraryDir.
 task prepareProotLibs(type: Exec) {
-    dependsOn copyG4fAssets
+    mustRunAfter 'copyG4fAssets'
     commandLine 'python3', "${rootDir}/prepare_proot.py"
     inputs.file("src/main/assets/container/catalog.json")
     inputs.file("${rootDir}/prepare_proot.py")
     outputs.dir("src/main/jniLibs")
 }
 
-preBuild.dependsOn copyG4fAssets, copyContainerBinAssets, copyNovncAssets, prepareProotLibs
+preBuild.dependsOn copyG4fAssets, copyContainerBinAssets, copyNovncAssets,
+        prepareProotLibs, prepareCaBundle
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'

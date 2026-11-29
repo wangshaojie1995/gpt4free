@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
@@ -33,6 +34,8 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import org.json.JSONObject;
+
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
@@ -41,15 +44,19 @@ public class MainActivity extends Activity {
     private WebView webView;
     private FrameLayout rootLayout;
     private ExecutorService executor;
+    // Text from a selection menu, Share sheet or opened link, queued until the
+    // chat UI has finished loading and its extension bridge is listening.
+    private String pendingPrompt;
+    private boolean chatLoaded;
     public static final int PORT = 1337;
     // Startup wait budget for the embedded server, and the per-request read
     // timeout (the first request may fetch the UI from the CDN).
     private static final long STARTUP_TIMEOUT_MS = 120_000L;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final String APP_DIR = "app";
-    // v8: bundled g4f package updated (GUI "/" route fix, version checks
-    // disabled on Android). Bump also cleans the stale extraction.
-    private static final String EXTRACTION_VERSION = "8";
+    // v9: bundled g4f package updated with the mobile MCP bridge. Bump also
+    // cleans the stale extraction.
+    private static final String EXTRACTION_VERSION = "10";
 
     // File chooser (image / file upload from the chat UI)
     private static final int FILE_CHOOSER_REQUEST = 1001;
@@ -57,6 +64,7 @@ public class MainActivity extends Activity {
 
     // Mic / camera permissions (audio recording, camera capture)
     private static final int WEB_PERMISSION_REQUEST = 1002;
+    private static final int MOBILE_MCP_CAMERA_REQUEST = 1003;
     private PermissionRequest pendingWebPermissionRequest;
     private static final String[] NEEDED_PERMISSIONS = {
         Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA
@@ -75,8 +83,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        handleIncomingIntent(getIntent());
 
         executor = Executors.newFixedThreadPool(2);
+        if (checkSelfPermission(Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.CAMERA },
+                    MOBILE_MCP_CAMERA_REQUEST);
+        }
 
         if (!Python.isStarted()) {
             Python.start(new AndroidPlatform(getApplicationContext()));
@@ -112,6 +126,16 @@ public class MainActivity extends Activity {
                 // Patch navigator.clipboard to use the native bridge (reliable
                 // read+write in WebView, no permission quirks)
                 view.evaluateJavascript(CLIPBOARD_PATCH_JS, null);
+                // A prompt from the phone's selection menu has to wait until
+                // the chat page (and its message listener) is ready.
+                if (view == webView && url != null && url.startsWith(chatUrl())) {
+                    chatLoaded = true;
+                    if (pendingPrompt != null) {
+                        String prompt = pendingPrompt;
+                        pendingPrompt = null;
+                        askChat(prompt);
+                    }
+                }
                 // Once the real chat UI is up, drop the native splash/error
                 // pages (data: URLs) from the back history so navigating back
                 // never shows the loading screen again.
@@ -164,6 +188,47 @@ public class MainActivity extends Activity {
         webView.setBackgroundColor(Color.parseColor("#101411"));
         showSplash();
         startServer();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    /** Accept prompts from other apps: the system text selection menu
+     *  ("Ask G4F"), Chrome's Share sheet (ACTION_SEND), and "Open with G4F
+     *  Chat" for links (ACTION_VIEW). The chat UI exposes the same
+     *  g4f-ext:ask bridge that the browser extension uses for quick actions. */
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        String prompt = null;
+        if (Intent.ACTION_PROCESS_TEXT.equals(action)) {
+            CharSequence selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
+            if (selected != null) prompt = selected.toString();
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (shared != null) prompt = shared.toString();
+        } else if (Intent.ACTION_VIEW.equals(action)) {
+            Uri uri = intent.getData();
+            if (uri != null) prompt = uri.toString();
+        }
+        if (prompt == null) return;
+        prompt = prompt.trim();
+        if (prompt.isEmpty()) return;
+        if (chatLoaded && webView != null) {
+            askChat(prompt);
+        } else {
+            pendingPrompt = prompt;
+        }
+    }
+
+    /** Hand a prompt to the chat UI once its message listener is registered. */
+    private void askChat(String prompt) {
+        webView.evaluateJavascript("window.postMessage({type:'g4f-ext:ask', prompt:"
+                + JSONObject.quote(prompt) + "}, location.origin);", null);
     }
 
     private static final String CLIPBOARD_PATCH_JS =
